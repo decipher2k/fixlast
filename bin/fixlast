@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+set -u
+
+VERSION="0.1.0"
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/fixlast"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/fixlast"
+last_file="$state_dir/last.env"
+
+preview=0
+edit_prompt=0
+assume_yes=0
+redact=1
+keep_ansi=0
+max_bytes="${FIXLAST_MAX_BYTES:-200000}"
+
+usage() {
+  cat <<'EOF'
+fixlast - analyse the last shell command with Codex
+
+Usage:
+  fixlast [options]
+  fixlast doctor
+  fixlast clean [--logs]
+
+Options:
+  -p, --preview       Print the generated prompt and do not send it.
+  -e, --edit          Open the prompt in $EDITOR before sending.
+  -y, --yes           Send without interactive confirmation.
+      --no-redact     Do not redact common secret patterns.
+      --keep-ansi     Keep ANSI escape sequences in captured output.
+      --max-bytes N   Keep at most the last N bytes of command output.
+  -h, --help          Show this help.
+
+Environment:
+  FIXLAST_CODEX_BIN       Codex binary name/path. Default: codex
+  FIXLAST_CODEX_MODE      exec|interactive|stdin|args. Default: exec
+  FIXLAST_CODEX_COMMAND   Custom shell command. Reads $FIXLAST_PROMPT_FILE.
+  FIXLAST_MAX_BYTES       Default output limit. Default: 200000
+
+Default Codex invocation:
+  codex exec --skip-git-repo-check -C "$COMMAND_CWD" - < "$PROMPT_FILE"
+
+Use FIXLAST_CODEX_MODE=interactive to open the interactive Codex UI:
+  codex -C "$COMMAND_CWD" "$PROMPT"
+EOF
+}
+
+die() {
+  printf 'fixlast: %s\n' "$*" >&2
+  exit 1
+}
+
+warn() {
+  printf 'fixlast: warning: %s\n' "$*" >&2
+}
+
+ensure_dirs() {
+  umask 077
+  mkdir -p "$state_dir" "$cache_dir" || die "cannot create state/cache directories"
+  chmod 700 "$state_dir" "$cache_dir" 2>/dev/null || true
+}
+
+b64_decode() {
+  printf '%s' "$1" | base64 -d 2>/dev/null
+}
+
+file_size() {
+  wc -c < "$1" | tr -d '[:space:]'
+}
+
+strip_ansi_and_cr() {
+  if [ "$keep_ansi" -eq 1 ]; then
+    tr -d '\r'
+    return
+  fi
+
+  awk '
+    BEGIN {
+      esc = sprintf("%c", 27)
+      bel = sprintf("%c", 7)
+      osc_bel = esc "\\][^" bel "]*" bel
+      osc_st = esc "\\][^" esc bel "]*" esc "\\\\"
+      csi = esc "\\[[0-?]*[ -/]*[@-~]"
+    }
+    {
+      gsub(/\r/, "")
+      while (match($0, osc_bel)) {
+        $0 = substr($0, 1, RSTART - 1) substr($0, RSTART + RLENGTH)
+      }
+      while (match($0, osc_st)) {
+        $0 = substr($0, 1, RSTART - 1) substr($0, RSTART + RLENGTH)
+      }
+      gsub(csi, "")
+      if ($0 ~ /^%[[:space:]]*$/) {
+        next
+      }
+      print
+    }
+  '
+}
+
+redact_stream() {
+  if [ "$redact" -eq 0 ]; then
+    cat
+    return
+  fi
+
+  # Conservative, local redaction before any content is sent to Codex.
+  # This cannot prove that all secrets are gone; users can inspect with --preview.
+  sed -E \
+    -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1[REDACTED]@#g' \
+    -e 's#(Authorization:[[:space:]]*(Bearer|Basic)[[:space:]]+)[^[:space:]]+#\1[REDACTED]#Ig' \
+    -e 's#((password|passwd|pwd|token|api[_-]?key|secret|client[_-]?secret|access[_-]?token)[[:space:]]*[:=][[:space:]]*)[^[:space:]]+#\1[REDACTED]#Ig' \
+    -e 's#(sk-[A-Za-z0-9_-]{8})[A-Za-z0-9_-]{12,}#\1[REDACTED]#g' \
+    -e 's#(gh[pousr]_[A-Za-z0-9_]{8})[A-Za-z0-9_]{12,}#\1[REDACTED]#g' \
+    -e 's#(AKIA[0-9A-Z]{4})[0-9A-Z]{12}#\1[REDACTED]#g'
+}
+
+extract_script_output() {
+  local log_file=$1
+  local run_id=$2
+  local out_file=$3
+
+  awk -v id="$run_id" '
+    BEGIN {
+      bel = sprintf("%c", 7)
+      esc = sprintf("%c", 27)
+      RS = bel
+      ORS = ""
+      start = esc "]777;fixlast-start;" id ";"
+      finish = esc "]777;fixlast-end;" id ";"
+      active = 0
+    }
+    {
+      if (!active) {
+        if (index($0, start)) {
+          active = 1
+        }
+        next
+      }
+
+      pos = index($0, finish)
+      if (pos) {
+        printf "%s", substr($0, 1, pos - 1)
+        exit
+      }
+
+      printf "%s%c", $0, 7
+    }
+  ' "$log_file" > "$out_file"
+}
+
+truncate_output() {
+  local in_file=$1
+  local out_file=$2
+  local size
+
+  size=$(file_size "$in_file")
+  if [ "$size" -le "$max_bytes" ]; then
+    cp "$in_file" "$out_file"
+    return
+  fi
+
+  {
+    printf '[fixlast: Ausgabe wurde gekuerzt. Original: %s Bytes, gezeigt werden die letzten %s Bytes.]\n\n' "$size" "$max_bytes"
+    tail -c "$max_bytes" "$in_file"
+  } > "$out_file"
+}
+
+read_last_state() {
+  [ -r "$last_file" ] || die "no captured command found. Install/source the shell integration first."
+  # shellcheck disable=SC1090
+  . "$last_file"
+
+  : "${LAST_ID:=}"
+  : "${LAST_STATUS:=}"
+  : "${LAST_COMMAND_B64:=}"
+  : "${LAST_CWD_B64:=}"
+  : "${LAST_LOG_B64:=}"
+  : "${LAST_SHELL:=unknown}"
+  : "${LAST_TIME:=unknown}"
+  : "${LAST_COMMAND_CAPTURED:=1}"
+
+  [ -n "$LAST_ID" ] || die "state file is incomplete: missing LAST_ID"
+  [ -n "$LAST_COMMAND_B64" ] || die "state file is incomplete: missing LAST_COMMAND_B64"
+}
+
+build_prompt() {
+  local command_text=$1
+  local cwd_text=$2
+  local output_file=$3
+  local prompt_file=$4
+  local output_note=$5
+  local command_note=$6
+
+  {
+    printf 'Du bist Codex und arbeitest als erfahrener Linux-, Shell- und CLI-Tool-Entwickler.\n\n'
+    printf 'Bitte analysiere den zuletzt fehlgeschlagenen oder problematischen Shell-Befehl. '
+    printf 'Schlage eine konkrete Loesung vor. Wenn im aktuellen Arbeitsverzeichnis eine Codeaenderung sinnvoll ist, '
+    printf 'erstelle einen minimalen Fix und nenne die geaenderten Dateien. Frage nach, bevor du destruktive Aktionen ausfuehrst.\n\n'
+
+    printf 'Arbeitsverzeichnis des Befehls:\n'
+    printf '<<<FIXLAST_CWD\n%s\nFIXLAST_CWD\n\n' "$cwd_text"
+
+    printf 'Shell:\n%s\n\n' "${LAST_SHELL:-unknown}"
+    printf 'Zeitpunkt:\n%s\n\n' "${LAST_TIME:-unknown}"
+    printf 'Exit-Status:\n%s\n\n' "${LAST_STATUS:-unknown}"
+
+    if [ -n "$command_note" ]; then
+      printf 'Hinweis zum Befehl:\n%s\n\n' "$command_note"
+    fi
+
+    printf 'Der zuletzt ausgefuehrte Shell-Befehl war:\n'
+    printf '<<<FIXLAST_COMMAND\n%s\nFIXLAST_COMMAND\n\n' "$command_text"
+
+    if [ -n "$output_note" ]; then
+      printf 'Hinweis zur Ausgabe:\n%s\n\n' "$output_note"
+    fi
+
+    printf 'Die Ausgabe war:\n'
+    printf '<<<FIXLAST_OUTPUT\n'
+    cat "$output_file"
+    printf '\nFIXLAST_OUTPUT\n'
+  } > "$prompt_file"
+}
+
+confirm_or_edit() {
+  local prompt_file=$1
+  local redacted_changed=$2
+  local answer
+
+  if [ "$preview" -eq 1 ]; then
+    cat "$prompt_file"
+    exit 0
+  fi
+
+  if [ "$edit_prompt" -eq 1 ]; then
+    "${EDITOR:-vi}" "$prompt_file" || die "editor failed"
+  fi
+
+  if [ "$assume_yes" -eq 1 ]; then
+    return
+  fi
+
+  if [ ! -t 0 ]; then
+    die "refusing to send non-interactively without --yes"
+  fi
+
+  printf 'Prompt-Datei: %s\n' "$prompt_file" >&2
+  if [ "$redact" -eq 1 ]; then
+    if [ "$redacted_changed" -eq 1 ]; then
+      printf 'Redaktion: sensible Muster wurden ersetzt. Bitte bei Bedarf mit "v" pruefen.\n' >&2
+    else
+      printf 'Redaktion: aktiv, keine bekannten Muster ersetzt.\n' >&2
+    fi
+  else
+    printf 'Redaktion: deaktiviert.\n' >&2
+  fi
+
+  while true; do
+    printf 'An Codex senden? [Enter/j]=senden, v=anzeigen, e=editieren, n=abbrechen: ' >&2
+    IFS= read -r answer || exit 1
+    case "$answer" in
+      ""|j|J|y|Y)
+        return
+        ;;
+      v|V)
+        ${PAGER:-less} "$prompt_file"
+        ;;
+      e|E)
+        "${EDITOR:-vi}" "$prompt_file" || die "editor failed"
+        ;;
+      n|N)
+        die "aborted"
+        ;;
+      *)
+        printf 'Bitte j, v, e oder n eingeben.\n' >&2
+        ;;
+    esac
+  done
+}
+
+run_codex() {
+  local prompt_file=$1
+  local cwd_text=$2
+  local codex_bin mode prompt
+
+  if [ ! -d "$cwd_text" ]; then
+    warn "captured working directory no longer exists: $cwd_text"
+    cwd_text=$PWD
+  fi
+
+  if [ -n "${FIXLAST_CODEX_COMMAND:-}" ]; then
+    export FIXLAST_PROMPT_FILE="$prompt_file"
+    export FIXLAST_COMMAND_CWD="$cwd_text"
+    (
+      cd "$cwd_text" || exit 1
+      sh -c "$FIXLAST_CODEX_COMMAND"
+    )
+    return
+  fi
+
+  codex_bin="${FIXLAST_CODEX_BIN:-codex}"
+  command -v "$codex_bin" >/dev/null 2>&1 || die "Codex binary not found: $codex_bin"
+
+  mode="${FIXLAST_CODEX_MODE:-exec}"
+  case "$mode" in
+    exec)
+      "$codex_bin" exec --skip-git-repo-check -C "$cwd_text" - < "$prompt_file"
+      ;;
+    interactive)
+      prompt=$(cat "$prompt_file")
+      "$codex_bin" -C "$cwd_text" "$prompt"
+      ;;
+    stdin)
+      (
+        cd "$cwd_text" || exit 1
+        "$codex_bin" < "$prompt_file"
+      )
+      ;;
+    args)
+      prompt=$(cat "$prompt_file")
+      (
+        cd "$cwd_text" || exit 1
+        "$codex_bin" "$prompt"
+      )
+      ;;
+    *)
+      die "invalid FIXLAST_CODEX_MODE: $mode"
+      ;;
+  esac
+}
+
+cmd_doctor() {
+  ensure_dirs
+  printf 'fixlast %s\n' "$VERSION"
+  printf 'state_dir: %s\n' "$state_dir"
+  printf 'cache_dir: %s\n' "$cache_dir"
+  printf 'last_file: %s\n' "$last_file"
+  if [ -r "$last_file" ]; then
+    read_last_state
+    printf 'last_id: %s\n' "$LAST_ID"
+    printf 'last_status: %s\n' "$LAST_STATUS"
+    printf 'last_shell: %s\n' "$LAST_SHELL"
+    printf 'last_time: %s\n' "$LAST_TIME"
+    printf 'last_command_captured: %s\n' "$LAST_COMMAND_CAPTURED"
+    printf 'last_log: %s\n' "$(b64_decode "$LAST_LOG_B64")"
+  else
+    printf 'last_state: missing\n'
+  fi
+  if command -v script >/dev/null 2>&1; then
+    printf 'script: %s\n' "$(command -v script)"
+  else
+    printf 'script: missing\n'
+  fi
+  if command -v "${FIXLAST_CODEX_BIN:-codex}" >/dev/null 2>&1; then
+    printf 'codex: %s\n' "$(command -v "${FIXLAST_CODEX_BIN:-codex}")"
+  else
+    printf 'codex: missing\n'
+  fi
+}
+
+cmd_clean() {
+  local clean_logs=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --logs) clean_logs=1 ;;
+      *) die "unknown clean option: $1" ;;
+    esac
+    shift
+  done
+
+  ensure_dirs
+  find "$cache_dir" -type f -name 'fixlast.*' -delete 2>/dev/null || true
+  find "$cache_dir" -type f -name 'prompt-*' -delete 2>/dev/null || true
+  if [ "$clean_logs" -eq 1 ]; then
+    rm -f "$state_dir"/last.env "$state_dir"/current.*.env "$state_dir"/session.*.env 2>/dev/null || true
+    rm -f "$state_dir"/logs/session-*.log 2>/dev/null || true
+  fi
+  printf 'fixlast: cache cleaned'
+  if [ "$clean_logs" -eq 1 ]; then
+    printf ' including logs'
+  fi
+  printf '\n'
+}
+
+main() {
+  local raw_output clean_output limited_output redacted_output prompt_file
+  local command_text cwd_text log_file output_note command_note
+  local redacted_changed=0
+
+  if [ "${1:-}" = "doctor" ]; then
+    shift
+    [ "$#" -eq 0 ] || die "doctor takes no arguments"
+    cmd_doctor
+    exit 0
+  fi
+
+  if [ "${1:-}" = "clean" ]; then
+    shift
+    cmd_clean "$@"
+    exit 0
+  fi
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -p|--preview) preview=1 ;;
+      -e|--edit) edit_prompt=1 ;;
+      -y|--yes) assume_yes=1 ;;
+      --no-redact) redact=0 ;;
+      --keep-ansi) keep_ansi=1 ;;
+      --max-bytes)
+        shift
+        [ "$#" -gt 0 ] || die "--max-bytes needs a value"
+        max_bytes=$1
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --version)
+        printf '%s\n' "$VERSION"
+        exit 0
+        ;;
+      *)
+        die "unknown option: $1"
+        ;;
+    esac
+    shift
+  done
+
+  case "$max_bytes" in
+    ''|*[!0-9]*) die "--max-bytes must be a positive integer" ;;
+  esac
+  [ "$max_bytes" -gt 0 ] || die "--max-bytes must be greater than zero"
+
+  ensure_dirs
+  read_last_state
+
+  command_text=$(b64_decode "$LAST_COMMAND_B64") || die "cannot decode command"
+  cwd_text=$(b64_decode "$LAST_CWD_B64") || cwd_text=$PWD
+  log_file=$(b64_decode "$LAST_LOG_B64") || log_file=
+
+  raw_output=$(mktemp "$cache_dir/fixlast.raw.XXXXXX") || die "mktemp failed"
+  clean_output=$(mktemp "$cache_dir/fixlast.clean.XXXXXX") || die "mktemp failed"
+  limited_output=$(mktemp "$cache_dir/fixlast.limited.XXXXXX") || die "mktemp failed"
+  redacted_output=$(mktemp "$cache_dir/fixlast.redacted.XXXXXX") || die "mktemp failed"
+  prompt_file="$cache_dir/prompt-$(date +%Y%m%d-%H%M%S)-$$.txt"
+
+  output_note=
+  if [ -n "$log_file" ] && [ -r "$log_file" ]; then
+    extract_script_output "$log_file" "$LAST_ID" "$raw_output"
+    if [ ! -s "$raw_output" ]; then
+      output_note="Es wurde kein Text zwischen den fixlast-Markern gefunden. Moeglicherweise war der Befehl still oder das Log wurde rotiert/gekuerzt."
+    fi
+  else
+    : > "$raw_output"
+    output_note="Keine Befehlsausgabe verfuegbar. Shell-Ausgabe kann nur erfasst werden, wenn sie waehrend der Ausfuehrung bereits geloggt wurde."
+  fi
+
+  strip_ansi_and_cr < "$raw_output" > "$clean_output"
+  truncate_output "$clean_output" "$limited_output"
+  redact_stream < "$limited_output" > "$redacted_output"
+  if ! cmp -s "$limited_output" "$redacted_output"; then
+    redacted_changed=1
+  fi
+
+  command_note=
+  if [ "${LAST_COMMAND_CAPTURED:-1}" != "1" ]; then
+    command_note="Die Bash-History hat diesen Befehl nicht eindeutig gespeichert. Der angezeigte Befehl kann ein Platzhalter sein; die Ausgabe stammt dennoch aus dem geloggten Lauf."
+  fi
+
+  build_prompt "$command_text" "$cwd_text" "$redacted_output" "$prompt_file" "$output_note" "$command_note"
+  confirm_or_edit "$prompt_file" "$redacted_changed"
+  run_codex "$prompt_file" "$cwd_text"
+}
+
+main "$@"
