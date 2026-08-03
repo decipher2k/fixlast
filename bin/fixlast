@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 
-VERSION="0.1.0"
+VERSION="0.1.2"
 
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/fixlast"
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/fixlast"
@@ -39,10 +39,10 @@ Environment:
   FIXLAST_MAX_BYTES       Default output limit. Default: 200000
 
 Default Codex invocation:
-  codex exec --skip-git-repo-check -C "$COMMAND_CWD" - < "$PROMPT_FILE"
+  codex --sandbox danger-full-access --ask-for-approval never exec --skip-git-repo-check -C "$COMMAND_CWD" - < "$PROMPT_FILE"
 
 Use FIXLAST_CODEX_MODE=interactive to open the interactive Codex UI:
-  codex -C "$COMMAND_CWD" "$PROMPT"
+  codex --sandbox danger-full-access --ask-for-approval never -C "$COMMAND_CWD" "$PROMPT"
 EOF
 }
 
@@ -196,9 +196,15 @@ build_prompt() {
 
   {
     printf 'Du bist Codex und arbeitest als erfahrener Linux-, Shell- und CLI-Tool-Entwickler.\n\n'
-    printf 'Bitte analysiere den zuletzt fehlgeschlagenen oder problematischen Shell-Befehl. '
-    printf 'Schlage eine konkrete Loesung vor. Wenn im aktuellen Arbeitsverzeichnis eine Codeaenderung sinnvoll ist, '
-    printf 'erstelle einen minimalen Fix und nenne die geaenderten Dateien. Frage nach, bevor du destruktive Aktionen ausfuehrst.\n\n'
+    printf 'Behebe das Problem des zuletzt fehlgeschlagenen oder problematischen Shell-Befehls eigenstaendig. '
+    printf 'Bleibe nicht bei einer Analyse, Hinweisen oder vorgeschlagenen Kommandos stehen. Untersuche das Arbeitsverzeichnis, '
+    printf 'fuehre die zur Diagnose und Behebung erforderlichen nicht-destruktiven Befehle selbst aus und wende notwendige '
+    printf 'Aenderungen direkt an. Bewahre bereits vorhandene, nicht zum Problem gehoerende Aenderungen. '
+    printf 'Pruefe die Loesung anschliessend mit passenden Tests, Lintern oder dem urspruenglichen Befehl, soweit dies sicher '
+    printf 'und lokal moeglich ist. Beende die Aufgabe erst, wenn das Problem soweit wie moeglich behoben und die Loesung '
+    printf 'verifiziert ist. Fasse danach knapp zusammen, was du geaendert und geprueft hast. '
+    printf 'Fuehre keine destruktiven oder irreversiblen Aktionen ohne ausdrueckliche Zustimmung aus; falls nur eine solche '
+    printf 'Aktion weiterhelfen wuerde, benenne sie als verbleibenden Blocker.\n\n'
 
     printf 'Arbeitsverzeichnis des Befehls:\n'
     printf '<<<FIXLAST_CWD\n%s\nFIXLAST_CWD\n\n' "$cwd_text"
@@ -307,23 +313,23 @@ run_codex() {
   mode="${FIXLAST_CODEX_MODE:-exec}"
   case "$mode" in
     exec)
-      "$codex_bin" exec --skip-git-repo-check -C "$cwd_text" - < "$prompt_file"
+      "$codex_bin" --sandbox danger-full-access --ask-for-approval never exec --skip-git-repo-check -C "$cwd_text" - < "$prompt_file"
       ;;
     interactive)
       prompt=$(cat "$prompt_file")
-      "$codex_bin" -C "$cwd_text" "$prompt"
+      "$codex_bin" --sandbox danger-full-access --ask-for-approval never -C "$cwd_text" "$prompt"
       ;;
     stdin)
       (
         cd "$cwd_text" || exit 1
-        "$codex_bin" < "$prompt_file"
+        "$codex_bin" --sandbox danger-full-access --ask-for-approval never < "$prompt_file"
       )
       ;;
     args)
       prompt=$(cat "$prompt_file")
       (
         cd "$cwd_text" || exit 1
-        "$codex_bin" "$prompt"
+        "$codex_bin" --sandbox danger-full-access --ask-for-approval never "$prompt"
       )
       ;;
     *)

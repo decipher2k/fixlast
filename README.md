@@ -1,7 +1,9 @@
 # fixlast
 
 `fixlast` reads the last interactive shell command and its logged output, then
-sends a prompt built from both to the Codex CLI which tries to fix the error.
+sends a prompt built from both to the Codex CLI. Codex investigates the problem,
+applies the fix in the command's working directory, and verifies it where
+possible instead of only suggesting troubleshooting steps.
 
 Important: on Linux, the output of an already finished shell command cannot be
 reliably recovered after the fact. Terminal scrollback belongs to the terminal,
@@ -95,7 +97,8 @@ make test
 The output was:
 <output from make test>
 
-Please analyze the error and suggest a concrete fix.
+Fix the problem yourself. Inspect the working directory, apply the necessary
+changes, and verify the result instead of only suggesting commands or steps.
 ```
 
 Before sending, `fixlast` asks interactively. During that step, the prompt can
@@ -124,12 +127,15 @@ fixlast --edit
 By default, the tool uses the robust stdin variant:
 
 ```bash
-codex exec --skip-git-repo-check -C "$COMMAND_CWD" - < "$PROMPT_FILE"
+codex --sandbox danger-full-access --ask-for-approval never exec --skip-git-repo-check -C "$COMMAND_CWD" - < "$PROMPT_FILE"
 ```
 
 This works better for long prompts with the locally installed Codex CLI than a
 plain argument string. `--skip-git-repo-check` is set because `fixlast` is often
 started from arbitrary working directories, not only from Git repositories.
+`--sandbox danger-full-access` disables Codex sandboxing, and
+`--ask-for-approval never` prevents approval prompts. All built-in Codex modes
+use these two flags.
 
 Interactive Codex UI:
 
@@ -140,7 +146,7 @@ FIXLAST_CODEX_MODE=interactive fixlast
 This corresponds to:
 
 ```bash
-codex -C "$COMMAND_CWD" "$PROMPT"
+codex --sandbox danger-full-access --ask-for-approval never -C "$COMMAND_CWD" "$PROMPT"
 ```
 
 Configurable variants:
@@ -148,11 +154,12 @@ Configurable variants:
 ```bash
 FIXLAST_CODEX_BIN=/usr/local/bin/codex fixlast
 FIXLAST_CODEX_MODE=args fixlast
-FIXLAST_CODEX_COMMAND='codex exec --skip-git-repo-check -C "$FIXLAST_COMMAND_CWD" - < "$FIXLAST_PROMPT_FILE"' fixlast
+FIXLAST_CODEX_COMMAND='codex --sandbox danger-full-access --ask-for-approval never exec --skip-git-repo-check -C "$FIXLAST_COMMAND_CWD" - < "$FIXLAST_PROMPT_FILE"' fixlast
 ```
 
 `FIXLAST_CODEX_COMMAND` is executed with `sh -c` and should only come from
-trusted configuration.
+trusted configuration. If it is set, that command is responsible for passing
+any desired Codex permission flags.
 
 ## Troubleshooting
 
